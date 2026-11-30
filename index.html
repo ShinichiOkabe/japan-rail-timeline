@@ -453,13 +453,21 @@ loadLand();
 async function loadLand(){
   // まず同じ場所に置いた詳しい海岸線（land.json：Natural Earth 1:10m の日本部分、経度・緯度の輪の配列）を使う
   try{
-    const rings=await fetch('land.json').then(r=>{ if(!r.ok) throw 0; return r.json(); });
+    const LJ=await fetch('land.json').then(r=>{ if(!r.ok) throw 0; return r.json(); });
+    const rings=Array.isArray(LJ)?LJ:LJ.rings;
     const els=[];
     rings.forEach(r=>{ if(!r||r.length<4||!landRing(r)) return;
       const el=document.createElementNS(NS,'path');
       el.setAttribute('d','M'+r.map(([lo,la])=>{const q=proj(la,lo);return q[0].toFixed(2)+' '+q[1].toFixed(2)}).join('L')+'Z');
       el.setAttribute('fill','var(--land)'); el.setAttribute('stroke','var(--coast)'); el.setAttribute('stroke-width','1');
       el.setAttribute('vector-effect','non-scaling-stroke'); el.style.pointerEvents='none'; els.push(el); });
+    // 海岸線が粗くて線路や駅が海に出る所は、陸の色で継ぎ当てをする（海岸線より上に塗るので、そこだけ陸が少し広がる）
+    if(!Array.isArray(LJ)){
+      (LJ.patch||[]).forEach(pa=>{ const w=pa[0]; let d=''; for(let j=1;j<pa.length;j+=2){ const q=proj(pa[j+1],pa[j]); d+=(j>1?'L':'M')+q[0].toFixed(2)+' '+q[1].toFixed(2); }
+        const el=document.createElementNS(NS,'path'); el.setAttribute('d',d); el.setAttribute('fill','none'); el.setAttribute('stroke','var(--land)');
+        el.setAttribute('stroke-width',(w*K).toFixed(3)); el.setAttribute('stroke-linecap','round'); el.setAttribute('stroke-linejoin','round'); el.style.pointerEvents='none'; els.push(el); });
+      (LJ.dot||[]).forEach(([r,lo,la])=>{ const q=proj(la,lo); const c=document.createElementNS(NS,'circle'); c.setAttribute('cx',q[0].toFixed(2)); c.setAttribute('cy',q[1].toFixed(2)); c.setAttribute('r',(r*K).toFixed(3)); c.setAttribute('fill','var(--land)'); c.style.pointerEvents='none'; els.push(c); });
+    }
     if(els.length>=50){ gLand.replaceChildren(...els); $('landnote').textContent=T('海岸線：Natural Earth 1:10m（パブリックドメイン）','Coastline: Natural Earth 1:10m (public domain)'); return; }
   }catch(e){ /* 無ければ従来の方法 */ }
   try{
@@ -527,11 +535,33 @@ let NET=null, STA=null, netEls=[], showClosed=true, selSta=null;
 const TYPE=['','新幹線','JR在来線（旧国鉄）','公営','民営','第三セクター'];
 const TYPE_EN=['','Shinkansen','JR conventional line (former JNR)','public','private','third sector'];
 function netYear(){ const y=+tYm().slice(0,4); return NET ? Math.min(y, NET.Y1) : y; }
+// 線をなめらかな曲線で描く（点は通ったまま、角を丸める。鉄道はカクカク曲がらないため）
+function smoothD(pts){
+  if(pts.length<3) return pts.map((q,i)=>(i?'L':'M')+q[0].toFixed(2)+' '+q[1].toFixed(2)).join('');
+  let d='M'+pts[0][0].toFixed(2)+' '+pts[0][1].toFixed(2);
+  for(let i=0;i<pts.length-1;i++){
+    const p0=pts[i-1]||pts[i], p1=pts[i], p2=pts[i+1], p3=pts[i+2]||p2;
+    const L=Math.hypot(p2[0]-p1[0],p2[1]-p1[1]);
+    const ctl=(a,b,base)=>{ let dx=(b[0]-a[0])/6, dy=(b[1]-a[1])/6; const m=Math.hypot(dx,dy), lim=L*0.4; if(m>lim&&m>0){ dx*=lim/m; dy*=lim/m; } return [base[0]+dx, base[1]+dy]; };
+    const c1=ctl(p0,p2,p1), c2b=ctl(p3,p1,p2);
+    d+='C'+c1[0].toFixed(2)+' '+c1[1].toFixed(2)+' '+c2b[0].toFixed(2)+' '+c2b[1].toFixed(2)+' '+p2[0].toFixed(2)+' '+p2[1].toFixed(2);
+  }
+  return d; }
+// 駅の位置を、その路線の線の上の最も近い点に合わせる（駅の丸と線が離れて見えないように）
+function snapStations(){
+  const byName=new Map(); NET.lines.forEach((l,i)=>l[1].forEach(x=>{ if(!byName.has(x[0])) byName.set(x[0],new Set()); byName.get(x[0]).add(i); }));
+  const kx=Math.cos(36*Math.PI/180);
+  STA.forEach(r=>{ const ids=byName.get(r[1]); if(!ids) return; const px=r[7], py=r[8]; let best=null, bd=0.008;
+    ids.forEach(i=>{ const f=NET.lines[i][3]; for(let j=2;j<f.length;j+=2){ const ax=f[j-2],ay=f[j-1],bx=f[j],by=f[j+1];
+      const vx=(bx-ax)*kx, vy=by-ay, wx=(px-ax)*kx, wy=py-ay, L=vx*vx+vy*vy; let t=L?(wx*vx+wy*vy)/L:0; t=t<0?0:t>1?1:t;
+      const dd=Math.hypot(wx-t*vx,wy-t*vy); if(dd<bd){ bd=dd; best=[ax+(bx-ax)*t, ay+(by-ay)*t]; } } });
+    if(best){ r[7]=+best[0].toFixed(5); r[8]=+best[1].toFixed(5); } }); }
 function buildNet(){
   const frag=document.createDocumentFragment();
   NET.lines.forEach((l,i)=>{
-    const [t,names,ivs,flat]=l; let d='';
-    for(let j=0;j<flat.length;j+=2){const q=proj(flat[j+1],flat[j]); d+=(j?'L':'M')+q[0].toFixed(1)+' '+q[1].toFixed(1);}
+    const [t,names,ivs,flat]=l; const pts=[];
+    for(let j=0;j<flat.length;j+=2) pts.push(proj(flat[j+1],flat[j]));
+    const d=smoothD(pts);
     const el=document.createElementNS(NS,'path'); el.setAttribute('d',d); el.setAttribute('fill','none');
     el.setAttribute('vector-effect','non-scaling-stroke'); el.setAttribute('stroke-linejoin','round'); el.setAttribute('stroke-linecap','round');
     el.dataset.net=i; el.style.cursor='pointer';
@@ -932,7 +962,7 @@ function evGeom(e){
   const run=(pc,dt)=>{ for(const t of tries){ const r=route(pc,dt,t); if(r) return r; } return null; };
   e._g = (named.length&&run(named,4)) || run(near,1.8); // 路線名で見つからなければ、近くの線路をたどる（遠回りは不可）
   return e._g; }
-const evD=(e,pts)=>evGeom(e) ? evGeom(e).map(f=>{ let d=''; for(let j=0;j<f.length;j+=2){ const q=proj(f[j+1],f[j]); d+=(j?'L':'M')+q[0].toFixed(1)+' '+q[1].toFixed(1); } return d; })
+const evD=(e,pts)=>evGeom(e) ? evGeom(e).map(f=>{ const a=[]; for(let j=0;j<f.length;j+=2) a.push(proj(f[j+1],f[j])); return smoothD(a); })
 .join('') : dpath(pts);
 let GONE_YMS=[]; const gk=()=>{ const t=tYm(); return GONE_YMS.filter(g=>t>=g).length; }; // 2025年より後の廃止のうち、表示中の年月までに済んだ数（キャッシュの区別用）
 function staActive(r,y){ const e=r[6]===9999?9999:r[6]; if(r.gone && y>=NET.Y1 && goneNow(r.gone)) return false; return r[5]<=y && y<=e; }
@@ -984,7 +1014,7 @@ function drawStations(){
   gSta.append(frag);
 }
 Promise.all([fetch('net.json').then(r=>r.json()), fetch('stations.json').then(r=>r.json()), fetch('readings.json').then(r=>r.json()).catch(()=>null)])
-  .then(([n,s,yy])=>{ NET=n; STA=s; YOMI=yy; GROUP=new Map(); STA.forEach((r,i)=>{ if(!GROUP.has(r[9])) GROUP.set(r[9],[]); GROUP.get(r[9]).push(i); }); applyFutureClosures(); buildNet(); $('netnote').textContent=T(`路線網と駅：国土数値情報（鉄道時系列データ、${NET.Y1}年まで）`,`Network and stations: National Land Numerical Information (railway time series, up to ${NET.Y1}). Line and operator names are shown in Japanese.`); update(); })
+  .then(([n,s,yy])=>{ NET=n; STA=s; YOMI=yy; GROUP=new Map(); STA.forEach((r,i)=>{ if(!GROUP.has(r[9])) GROUP.set(r[9],[]); GROUP.get(r[9]).push(i); }); snapStations(); applyFutureClosures(); buildNet(); $('netnote').textContent=T(`路線網と駅：国土数値情報（鉄道時系列データ、${NET.Y1}年まで）`,`Network and stations: National Land Numerical Information (railway time series, up to ${NET.Y1}). Line and operator names are shown in Japanese.`); update(); })
   .catch(()=>{ $('netnote').textContent=T('国土数値情報の路線データを読み込めませんでした。年表の区間のみ表示しています。','Could not load the network data. Only timeline sections are shown.'); });
 
 // ---- 年表の区間（予定・選択中・絞り込み結果を重ねて表示）
